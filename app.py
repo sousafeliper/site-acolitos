@@ -926,7 +926,7 @@ def renderizar_card_missa(missa_id: int, nome_usuario: str):
         if detalhes:
             detalhe_vagas = f" (Reservas: {' | '.join(detalhes)})"
         else:
-            detalhe_vagas = " (Abertas para todos)"
+            detalhe_vagas = ""
             
         st.caption(f"👥 **{missa['vagas_preenchidas']}/{missa['vagas_totais']} vagas preenchidas**{detalhe_vagas}")
         
