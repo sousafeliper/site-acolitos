@@ -48,7 +48,7 @@ def init_connection_pool():
     try:
         database_url = st.secrets.get("DATABASE_URL")
         if database_url:
-            return psycopg2.pool.ThreadedConnectionPool(1, 40, database_url)
+            return psycopg2.pool.ThreadedConnectionPool(1, 10, database_url)
         else:
             st.warning("⚠️ **Configuração de banco de dados não encontrada.**")
             return None
@@ -77,9 +77,10 @@ def release_db_connection(conn):
 
 # ==================== FUNÇÕES DE BANCO DE DADOS ====================
 
+@st.cache_resource(show_spinner=False)
 def criar_tabelas():
     conn = get_db_connection()
-    if not conn: return
+    if not conn: return False
     cursor = None
     try:
         cursor = conn.cursor()
@@ -140,14 +141,16 @@ def criar_tabelas():
             conn.commit()
         except psycopg2.Error:
             if conn: conn.rollback()
-            
+        return True
     except psycopg2.Error as e:
         st.error(f"Erro ao criar tabelas: {e}")
         if conn: conn.rollback()
+        return False
     finally:
         if cursor: cursor.close()
         release_db_connection(conn)
 
+@st.cache_data(ttl=60, show_spinner=False)
 def arquivar_missas_antigas():
     conn = get_db_connection()
     if not conn: return
@@ -170,7 +173,7 @@ def arquivar_missas_antigas():
             cursor.execute("DELETE FROM missas WHERE id = %s", (m_id,))
             
         conn.commit()
-    except psycopg2.Error as e:
+    except psycopg2.Error:
         if conn: conn.rollback()
     finally:
         if cursor: cursor.close()
@@ -239,31 +242,6 @@ def listar_missas_futuras() -> List[Dict]:
         if cursor: cursor.close()
         release_db_connection(conn)
 
-def verificar_inscricao(missa_id: int, nome_acolito: str) -> bool:
-    conn = get_db_connection()
-    if not conn: return False
-    cursor = None
-    try:
-        cursor = conn.cursor()
-        cursor.execute("SELECT COUNT(*) FROM inscricoes WHERE missa_id = %s AND nome_acolito = %s", (missa_id, nome_acolito))
-        return cursor.fetchone()[0] > 0
-    except psycopg2.Error: return False
-    finally:
-        if cursor: cursor.close()
-        release_db_connection(conn)
-
-def obter_status_estagiario(nome: str) -> bool:
-    conn = get_db_connection()
-    if not conn: return False
-    cursor = conn.cursor()
-    try:
-        cursor.execute("SELECT is_estagiario FROM acolitos WHERE nome = %s", (nome,))
-        res = cursor.fetchone()
-        return res[0] if res else False
-    finally:
-        cursor.close()
-        release_db_connection(conn)
-
 def inscrever_acolito(missa_id: int, nome_acolito: str, ignorar_vagas: bool = False) -> Tuple[bool, str]:
     conn = get_db_connection()
     if not conn: return False, "Erro de conexão."
@@ -271,13 +249,17 @@ def inscrever_acolito(missa_id: int, nome_acolito: str, ignorar_vagas: bool = Fa
     try:
         cursor = conn.cursor()
         if not ignorar_vagas:
-            # Pega limites da missa
-            cursor.execute("SELECT vagas_totais, vagas_estagiarios, vagas_veteranos FROM missas WHERE id = %s", (missa_id,))
+            # Bloqueio transacional (FOR UPDATE) impede concorrência na última vaga
+            cursor.execute(
+                "SELECT vagas_totais, vagas_estagiarios, vagas_veteranos FROM missas WHERE id = %s FOR UPDATE",
+                (missa_id,)
+            )
             limites = cursor.fetchone()
-            if not limites: return False, "Missa não encontrada."
+            if not limites:
+                conn.rollback()
+                return False, "Missa não encontrada."
             vagas_totais, vagas_estag_exclusivas, vagas_vet_exclusivas = limites
             
-            # Tratamento de nulos por segurança
             vagas_estag_exclusivas = vagas_estag_exclusivas or 0
             vagas_vet_exclusivas = vagas_vet_exclusivas or 0
 
@@ -295,28 +277,32 @@ def inscrever_acolito(missa_id: int, nome_acolito: str, ignorar_vagas: bool = Fa
                 contagem[bool(is_est)] += qtd
                 
             total_inscritos = contagem[True] + contagem[False]
-            is_usuario_estagiario = obter_status_estagiario(nome_acolito)
+
+            # Verifica se o usuário é estagiário usando a mesma conexão/cursor
+            cursor.execute("SELECT is_estagiario FROM acolitos WHERE nome = %s", (nome_acolito,))
+            res_status = cursor.fetchone()
+            is_usuario_estagiario = bool(res_status[0]) if res_status else False
 
             # Regra Global: A missa já está totalmente lotada?
             if total_inscritos >= vagas_totais:
+                conn.rollback()
                 return False, "🔒 A escala para esta missa já está lotada."
 
             # Regras de Negócio por Categoria
             if is_usuario_estagiario:
-                # O estagiário precisa de um veterano primeiro
                 if contagem[False] == 0:
+                    conn.rollback()
                     return False, "⚠️ Um veterano precisa se inscrever na escala primeiro."
-                # O estagiário não pode ocupar as vagas exclusivas de veteranos
                 max_estagiarios = vagas_totais - vagas_vet_exclusivas
                 if contagem[True] >= max_estagiarios:
+                    conn.rollback()
                     return False, "🔒 Vagas limitadas: As vagas restantes são exclusivas para veteranos."
             else:
-                # O veterano não pode ocupar as vagas exclusivas de estagiários
                 max_veteranos = vagas_totais - vagas_estag_exclusivas
                 if contagem[False] >= max_veteranos:
+                    conn.rollback()
                     return False, "🔒 Vagas limitadas: As vagas restantes são exclusivas para estagiários."
         
-        # Se passou pelas regras, insere no banco
         cursor.execute("INSERT INTO inscricoes (missa_id, nome_acolito) VALUES (%s, %s)", (missa_id, nome_acolito))
         conn.commit()
         return True, "✅ Inscrição confirmada!"
@@ -355,7 +341,7 @@ def cadastrar_missa(data: str, hora: str, descricao: str, vagas_totais: int, vag
         )
         conn.commit()
         return True
-    except psycopg2.Error as e:
+    except psycopg2.Error:
         if conn: conn.rollback()
         return False
     finally:
@@ -382,6 +368,7 @@ def atualizar_missa(missa_id: int, data: str, hora: str, descricao: str, vagas_t
         if cursor: cursor.close()
         release_db_connection(conn)
 
+@st.cache_data(ttl=60, show_spinner=False)
 def obter_ranking_filtrado(periodo: str = 'anual', data_referencia: date = None):
     conn = get_db_connection()
     if not conn: return []
@@ -488,8 +475,9 @@ def excluir_missa(missa_id: int) -> bool:
         cursor.execute("DELETE FROM inscricoes WHERE missa_id = %s", (missa_id,))
         cursor.execute("DELETE FROM missas WHERE id = %s", (missa_id,))
         conn.commit()
+        obter_ranking_filtrado.clear()
         return True
-    except psycopg2.Error as e:
+    except psycopg2.Error:
         if conn: conn.rollback()
         return False
     finally:
@@ -504,6 +492,7 @@ def remover_inscricao_admin(missa_id: int, nome_acolito: str) -> bool:
         cursor = conn.cursor()
         cursor.execute("DELETE FROM inscricoes WHERE missa_id = %s AND nome_acolito = %s", (missa_id, nome_acolito))
         conn.commit()
+        obter_ranking_filtrado.clear()
         return cursor.rowcount > 0
     except psycopg2.Error:
         if conn: conn.rollback()
@@ -576,8 +565,9 @@ def alterar_nome_acolito(nome_antigo: str, nome_novo: str) -> bool:
         cursor.execute("UPDATE inscricoes SET nome_acolito = %s WHERE nome_acolito = %s", (nome_novo.strip(), nome_antigo))
         cursor.execute("UPDATE historico_pontos SET nome_acolito = %s WHERE nome_acolito = %s", (nome_novo.strip(), nome_antigo))
         conn.commit()
+        obter_ranking_filtrado.clear()
         return True
-    except psycopg2.Error as e:
+    except psycopg2.Error:
         if conn: conn.rollback()
         return False
     finally:
@@ -630,6 +620,7 @@ def obter_ultimas_tres_missas(nome_acolito: str) -> List[Dict]:
         if cursor: cursor.close()
         release_db_connection(conn)
 
+@st.cache_data(ttl=60, show_spinner=False)
 def obter_frequencia_horarios(dias: int = 120) -> List[Tuple[int, str, List[Tuple[str, int]]]]:
     conn = get_db_connection()
     if not conn: return []
@@ -732,6 +723,7 @@ def excluir_missa_padrao(padrao_id: int) -> bool:
         if cursor: cursor.close()
         release_db_connection(conn)
 
+@st.cache_data(ttl=60, show_spinner=False)
 def gerar_missas_automaticamente():
     conn = get_db_connection()
     if not conn: return
@@ -942,7 +934,7 @@ def renderizar_card_missa(missa_id: int, nome_usuario: str):
             st.info(f"✨ **Escalados:** {', '.join(missa['nomes_inscritos'])}")
         
         st.write("")
-        esta_inscrito = verificar_inscricao(missa['id'], nome_usuario)
+        esta_inscrito = nome_usuario in missa['nomes_inscritos']
         
         if esta_inscrito:
             if st.button("❌ Cancelar minha Inscrição", key=f"btn_sair_{missa['id']}", use_container_width=True):
@@ -1168,7 +1160,7 @@ def fragment_agenda():
                 if st.button("Adicionar Selecionados", key=f"btn_multi_add_{m['id']}", type="secondary", use_container_width=True):
                     if selecionados:
                         for ac in selecionados:
-                            sucesso, msg = inscrever_acolito(m['id'], ac, ignorar_vagas=True) 
+                            inscrever_acolito(m['id'], ac, ignorar_vagas=True) 
                         st.toast(f"✅ {len(selecionados)} acólito(s) adicionado(s) com sucesso!")
                         st.rerun(scope="fragment")
                     else:
@@ -1212,6 +1204,7 @@ def fragment_historico():
                     if acolito_add: 
                         sucesso, msg = inscrever_acolito(m['id'], acolito_add, ignorar_vagas=True)
                         if sucesso:
+                            obter_ranking_filtrado.clear()
                             st.toast(f"Ponto adicionado para {acolito_add}!")
                         else:
                             st.error(msg)
